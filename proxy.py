@@ -17,24 +17,18 @@ MQTT_PASS = os.environ.get("MQTT_PASS", "")
 HTTP_LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "9091"))
 TCP_LISTEN_PORT = int(os.environ.get("TCP_LISTEN_PORT", "9092"))
 
-DEFAULT_DEVICE_ID = os.environ.get("CAMERA_DEVICE_ID", "abc123").lower()
+DEFAULT_DEVICE_ID = os.environ.get("CAMERA_DEVICE_ID", "ef0000000bf4e0bc").lower()
 DEFAULT_DEVICE_NAME = os.environ.get("CAMERA_NAME", f"IPCAM {DEFAULT_DEVICE_ID[-6:].upper()}")
 DISCOVERY_PREFIX = os.environ.get("MQTT_DISCOVERY_PREFIX", "homeassistant").strip("/")
-CLIENT_ID = os.environ.get("MQTT_CLIENT_ID", "poxy-ipc")
+CLIENT_ID = os.environ.get("MQTT_CLIENT_ID", "hapi_mqtt_proxy")
 
 # Seconds before a triggered HIPC sensor automatically resets to OFF (0 = never auto-clear)
 HIPC_OFF_DELAY = int(os.environ.get("HIPC_OFF_DELAY", "15"))
 
-AVAILABILITY_TOPIC = "poxy-ipc/proxy/status"
+AVAILABILITY_TOPIC = "hapi/proxy/status"
 
 discovered_lock = threading.Lock()
-discovered_devices: dict[str, dict] = {
-    DEFAULT_DEVICE_ID: {
-        "name": DEFAULT_DEVICE_NAME,
-        "model": "A40E_DL_c0_V0",
-        "sensor_name": "Human Detection",
-    }
-}
+discovered_sensors: dict[str, dict] = {}
 
 timers_lock = threading.Lock()
 off_timers: dict[str, threading.Timer] = {}
@@ -44,46 +38,46 @@ def sanitize_id(value: str) -> str:
     return re.sub(r"[^a-z0-9_]+", "_", value.lower()).strip("_")
 
 
-def state_topic_for(device_id: str) -> str:
-    return f"poxy-ipc/{device_id}/motion/state"
+def state_topic_for(entity_key: str) -> str:
+    return f"hapi/{entity_key}/motion/state"
 
 
-def discovery_topic_for(device_id: str) -> str:
-    return f"{DISCOVERY_PREFIX}/binary_sensor/{device_id}_motion/config"
+def discovery_topic_for(entity_key: str) -> str:
+    return f"{DISCOVERY_PREFIX}/binary_sensor/{entity_key}/config"
 
 
-def publish_discovery(client: mqtt.Client, device_id: str, meta: dict) -> None:
+def publish_discovery(client: mqtt.Client, entity_key: str, meta: dict) -> None:
     payload = {
         "name": meta["sensor_name"],
-        "unique_id": f"{device_id}_motion",
+        "unique_id": f"{entity_key}_motion",
         "device_class": "motion",
-        "state_topic": state_topic_for(device_id),
+        "state_topic": state_topic_for(entity_key),
         "payload_on": "ON",
         "payload_off": "OFF",
         "availability_topic": AVAILABILITY_TOPIC,
         "payload_available": "online",
         "payload_not_available": "offline",
         "device": {
-            "identifiers": [device_id.upper()],
-            "name": meta["name"],
+            "identifiers": [meta["device_id"].upper()],
+            "name": meta["device_name"],
             "model": meta["model"],
         },
     }
-    topic = discovery_topic_for(device_id)
+    topic = discovery_topic_for(entity_key)
     client.publish(topic, json.dumps(payload), qos=1, retain=True)
     print(f"[MQTT] Published discovery -> {topic}", flush=True)
 
 
-def ensure_discovered(client: mqtt.Client, device_id: str, meta: dict) -> None:
+def ensure_discovered(client: mqtt.Client, entity_key: str, meta: dict) -> None:
     with discovered_lock:
-        if device_id in discovered_devices:
+        if entity_key in discovered_sensors:
             return
-        discovered_devices[device_id] = meta
-    publish_discovery(client, device_id, meta)
+        discovered_sensors[entity_key] = meta
+    publish_discovery(client, entity_key, meta)
 
 
-def publish_state(device_id: str, state_val: str, auto_clear_seconds: int = 0) -> bool:
-    topic = state_topic_for(device_id)
+def publish_state(entity_key: str, state_val: str, auto_clear_seconds: int = 0) -> bool:
+    topic = state_topic_for(entity_key)
     info = mqtt_client.publish(topic, state_val, qos=1, retain=True)
     if info.rc != mqtt.MQTT_ERR_SUCCESS:
         print(f"[MQTT ERR] publish rc={info.rc}", flush=True)
@@ -92,21 +86,21 @@ def publish_state(device_id: str, state_val: str, auto_clear_seconds: int = 0) -
     print(f"[MQTT] {topic} -> {state_val}", flush=True)
 
     with timers_lock:
-        existing = off_timers.pop(device_id, None)
+        existing = off_timers.pop(entity_key, None)
         if existing is not None:
             existing.cancel()
 
         if state_val == "ON" and auto_clear_seconds > 0:
             def _clear():
                 with timers_lock:
-                    off_timers.pop(device_id, None)
+                    off_timers.pop(entity_key, None)
                 clear_info = mqtt_client.publish(topic, "OFF", qos=1, retain=True)
                 if clear_info.rc == mqtt.MQTT_ERR_SUCCESS:
                     print(f"[MQTT] {topic} -> OFF (auto-clear after {auto_clear_seconds}s)", flush=True)
 
             timer = threading.Timer(auto_clear_seconds, _clear)
             timer.daemon = True
-            off_timers[device_id] = timer
+            off_timers[entity_key] = timer
             timer.start()
 
     return True
@@ -117,9 +111,9 @@ def on_connect(client, userdata, flags, reason_code, properties):
         print(f"[MQTT] Connected to {MQTT_HOST}:{MQTT_PORT}", flush=True)
         client.publish(AVAILABILITY_TOPIC, "online", qos=1, retain=True)
         with discovered_lock:
-            items = list(discovered_devices.items())
-        for device_id, meta in items:
-            publish_discovery(client, device_id, meta)
+            items = list(discovered_sensors.items())
+        for entity_key, meta in items:
+            publish_discovery(client, entity_key, meta)
     else:
         print(f"[MQTT] Connection failed: {reason_code}", flush=True)
 
@@ -142,20 +136,23 @@ mqtt_client.reconnect_delay_set(min_delay=1, max_delay=30)
 
 
 def parse_camera_event(data: dict, client_ip: str) -> tuple[str, str, dict, int] | None:
-    """Return (device_id, state_val, meta, auto_clear_seconds) or None."""
+    """Return (entity_key, state_val, meta, auto_clear_seconds) or None."""
     # Class 1: HAPI camera (HumanShapeDetect + OccurFlag)
     if data.get("AlarmSubType") == "HumanShapeDetect":
         occur_flag = str(data.get("OccurFlag", "")).lower()
         if occur_flag not in ("true", "false"):
             return None
-        raw_id = str(data.get("DeviceID") or DEFAULT_DEVICE_ID)
+        raw_id = str(data.get("DeviceID") or f"hapi_{client_ip}")
         device_id = sanitize_id(raw_id)
+        type_slug = sanitize_id(str(data.get("AlarmSubType")))
+        entity_key = f"{device_id}_{type_slug}"
         meta = {
-            "name": DEFAULT_DEVICE_NAME if device_id == DEFAULT_DEVICE_ID else f"IPCAM {device_id[-6:].upper()}",
+            "device_id": device_id,
+            "device_name": DEFAULT_DEVICE_NAME if device_id == DEFAULT_DEVICE_ID else f"IPCAM {device_id}",
             "model": "A40E_DL_c0_V0",
-            "sensor_name": "Human Detection",
+            "sensor_name": "Human Shape Detection",
         }
-        return device_id, ("ON" if occur_flag == "true" else "OFF"), meta, 0
+        return entity_key, ("ON" if occur_flag == "true" else "OFF"), meta, 0
 
     # Class 2: HIPC camera (Type + Status + IP + DeviceName, raw TCP)
     if "Status" in data and "Type" in data:
@@ -169,13 +166,18 @@ def parse_camera_event(data: dict, client_ip: str) -> tuple[str, str, dict, int]
 
         cam_ip = str(data.get("IP") or client_ip)
         dev_name = str(data.get("DeviceName") or "HIPC")
+        alert_type = str(data.get("Type") or "Alert").strip()
+        type_slug = sanitize_id(alert_type) or "alert"
+
         device_id = sanitize_id(f"{dev_name}_{cam_ip}")
+        entity_key = f"{device_id}_{type_slug}"
         meta = {
-            "name": f"{dev_name} ({cam_ip})",
-            "model": f"HIPC ({data.get('Type')})",
-            "sensor_name": "Motion Detection",
+            "device_id": device_id,
+            "device_name": f"{dev_name} ({cam_ip})",
+            "model": "HIPC",
+            "sensor_name": f"{alert_type} Detection",
         }
-        return device_id, state_val, meta, HIPC_OFF_DELAY
+        return entity_key, state_val, meta, HIPC_OFF_DELAY
 
     return None
 
@@ -195,9 +197,9 @@ def process_payload_text(text_body: str, client_ip: str, source: str) -> tuple[i
         print(f"[{source} SKIP] from={client_ip} payload={data}", flush=True)
         return 200, b"Ignored"
 
-    device_id, state_val, meta, auto_clear_seconds = event
-    ensure_discovered(mqtt_client, device_id, meta)
-    if not publish_state(device_id, state_val, auto_clear_seconds=auto_clear_seconds):
+    entity_key, state_val, meta, auto_clear_seconds = event
+    ensure_discovered(mqtt_client, entity_key, meta)
+    if not publish_state(entity_key, state_val, auto_clear_seconds=auto_clear_seconds):
         return 502, b"MQTT publish failed"
 
     return 200, b"OK"
@@ -234,7 +236,6 @@ def handle_raw_tcp_client(conn: socket.socket, addr: tuple[str, int]) -> None:
             if not data:
                 break
             chunks.append(data)
-            # Stop early once a complete JSON object has been received
             combined = b"".join(chunks).decode("utf-8", errors="replace").lstrip()
             try:
                 json.JSONDecoder().raw_decode(combined)
